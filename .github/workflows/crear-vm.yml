@@ -1,0 +1,137 @@
+name: Cazador de capacidad OCI - vm-apis
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # cada 15 minutos
+  workflow_dispatch: {}       # permite lanzarlo a mano
+
+concurrency:
+  group: oci-vm-hunter        # nunca dos cazas a la vez
+
+permissions:
+  actions: write              # para auto-desactivarse al conseguir la VM
+  contents: read
+
+env:
+  # ---- Autenticacion OCI (GitHub Secrets) ----
+  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+  OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+  SUPPRESS_LABEL_WARNING: "True"
+  # ---- Configuracion de la VM (editable) ----
+  NOMBRE_VM: "vm-apis"
+  OCPUS: "1"
+  RAM_GB: "6"
+  DISK_GB: "50"
+  UBUNTU_VERSION: "22.04"
+  INTENTOS_POR_RUN: "12"      # 12 intentos x 60s = ~12 min por ronda
+  ESPERA_SEG: "60"
+
+jobs:
+  cazar-capacidad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Instalar OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Buscar capacidad e intentar crear la VM
+        id: caza
+        env:
+          VM_SSH_PUBLIC_KEY: ${{ secrets.VM_SSH_PUBLIC_KEY }}
+        run: |
+          set -u
+          C="$OCI_CLI_TENANCY"
+
+          # ---- GUARDIA: si la VM ya existe, no crear duplicados ----
+          EXISTE=$(oci compute instance list --compartment-id "$C" \
+            --display-name "$NOMBRE_VM" \
+            --query "data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'] | [0].id" \
+            --raw-output 2>/dev/null || true)
+          if [ -n "$EXISTE" ] && [ "$EXISTE" != "null" ]; then
+            echo "La VM '$NOMBRE_VM' ya existe. Nada que hacer."
+            echo "vm_lista=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # ---- Descubrimiento automatico ----
+          AD=$(oci iam availability-domain list --compartment-id "$C" \
+            --query 'data[0].name' --raw-output)
+          echo "Dominio de disponibilidad: OK"
+
+          IMAGE_ID=$(oci compute image list --compartment-id "$C" \
+            --operating-system "Canonical Ubuntu" \
+            --operating-system-version "$UBUNTU_VERSION" \
+            --shape "VM.Standard.A1.Flex" \
+            --sort-by TIMECREATED --sort-order DESC \
+            --query 'data[0].id' --raw-output)
+          if [ -z "$IMAGE_ID" ] || [ "$IMAGE_ID" = "null" ]; then
+            echo "ERROR: imagen Ubuntu $UBUNTU_VERSION ARM no encontrada."
+            exit 1
+          fi
+          echo "Imagen Ubuntu $UBUNTU_VERSION ARM: OK"
+
+          SUBNET_ID=$(oci network subnet list --compartment-id "$C" \
+            --query 'data[0].id' --raw-output 2>/dev/null || true)
+          if [ -z "$SUBNET_ID" ] || [ "$SUBNET_ID" = "null" ]; then
+            echo "ERROR: no hay subred. Crea la VCN (ya la tienes: vcn-spain)."
+            exit 1
+          fi
+          echo "Subred: OK"
+
+          # ---- BUCLE DE INTENTOS ----
+          n=0
+          until [ "$n" -ge "$INTENTOS_POR_RUN" ]; do
+            n=$((n+1))
+            echo "[$(date -u '+%H:%M:%S') UTC] Intento $n de $INTENTOS_POR_RUN..."
+
+            SALIDA=$(oci compute instance launch \
+              --availability-domain "$AD" \
+              --compartment-id "$C" \
+              --display-name "$NOMBRE_VM" \
+              --shape "VM.Standard.A1.Flex" \
+              --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$RAM_GB}" \
+              --image-id "$IMAGE_ID" \
+              --subnet-id "$SUBNET_ID" \
+              --assign-public-ip true \
+              --boot-volume-size-in-gbs "$DISK_GB" \
+              --metadata "{\"ssh_authorized_keys\":\"$VM_SSH_PUBLIC_KEY\"}" \
+              2>&1) && CREADA=si || CREADA=no
+
+            if [ "$CREADA" = "si" ] || echo "$SALIDA" | grep -q '"lifecycle-state"'; then
+              echo "=================================================="
+              echo " EXITO: instancia '$NOMBRE_VM' creada."
+              echo " IP publica: consola OCI -> Compute -> Instances"
+              echo "=================================================="
+              echo "## VM creada: $NOMBRE_VM" >> "$GITHUB_STEP_SUMMARY"
+              echo "Mira la IP publica en la consola OCI (Compute > Instances)." >> "$GITHUB_STEP_SUMMARY"
+              echo "vm_lista=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif echo "$SALIDA" | grep -qi "out of capacity\|OutOfCapacity\|InternalError"; then
+              echo "  Sin capacidad todavia."
+            elif echo "$SALIDA" | grep -qi "LimitExceeded\|QuotaExceeded"; then
+              echo "ERROR de limite free tier (no de capacidad)."
+              echo "Revisa si ya tienes instancias A1 consumiendo el limite (4 OCPU / 24GB)."
+              exit 1
+            elif echo "$SALIDA" | grep -qi "TooManyRequests\|429"; then
+              echo "  API saturada. Espera extra de 90s..."
+              sleep 90
+            else
+              echo "  Respuesta no esperada (se reintenta):"
+              echo "$SALIDA" | head -2
+            fi
+            sleep "$ESPERA_SEG"
+          done
+
+          echo "Sin capacidad en esta ronda. Proxima ronda automatica en ~15 min."
+          echo "vm_lista=false" >> "$GITHUB_OUTPUT"
+
+      - name: Apagar el cazador (VM conseguida)
+        if: steps.caza.outputs.vm_lista == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable "crear-vm.yml" --repo "$GITHUB_REPOSITORY" || true
+          echo "Cazador desactivado. Mision cumplida."
