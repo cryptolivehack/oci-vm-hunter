@@ -32,7 +32,7 @@ env:
   RAM_GB: "6"
   DISK_GB: "50"
   UBUNTU_VERSION: "22.04"
-  INTENTOS_POR_RUN: "8"       # 8 intentos x 60s = ~8 min (cabe en ventana de 10 min)
+  INTENTOS_POR_RUN: "6"       # 6 intentos x ~90s (llamada API + espera) = ~9 min, cabe en el timeout de 12
   ESPERA_SEG: "60"
 
 jobs:
