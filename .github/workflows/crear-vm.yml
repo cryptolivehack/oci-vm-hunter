@@ -2,11 +2,17 @@ name: Cazador de capacidad OCI - vm-apis
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # cada 15 minutos
+    # Horas en UTC. Espana en verano = UTC+2, en invierno = UTC+1.
+    # Franja caliente (madrugada espanola, cuando Oracle libera capacidad):
+    # 00:00-05:00 UTC = 02:00-07:00 hora espanola (verano). Cada 10 min.
+    - cron: "*/10 0-4 * * *"
+    # Resto del dia: cada 30 min para no malgastar intentos.
+    - cron: "*/30 5-23 * * *"
   workflow_dispatch: {}       # permite lanzarlo a mano
 
 concurrency:
   group: oci-vm-hunter        # nunca dos cazas a la vez
+  cancel-in-progress: false   # no cancelar una caza en curso al llegar la siguiente
 
 permissions:
   actions: write              # para auto-desactivarse al conseguir la VM
@@ -26,13 +32,13 @@ env:
   RAM_GB: "6"
   DISK_GB: "50"
   UBUNTU_VERSION: "22.04"
-  INTENTOS_POR_RUN: "12"      # 12 intentos x 60s = ~12 min por ronda
+  INTENTOS_POR_RUN: "8"       # 8 intentos x 60s = ~8 min (cabe en ventana de 10 min)
   ESPERA_SEG: "60"
 
 jobs:
   cazar-capacidad:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 12
     steps:
       - name: Instalar OCI CLI
         run: pip install --quiet oci-cli
