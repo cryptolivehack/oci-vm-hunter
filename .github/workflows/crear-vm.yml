@@ -32,13 +32,13 @@ env:
   RAM_GB: "6"
   DISK_GB: "50"
   UBUNTU_VERSION: "22.04"
-  INTENTOS_POR_RUN: "6"       # 6 intentos x ~90s (llamada API + espera) = ~9 min, cabe en el timeout de 12
+  CAZA_SEG: "540"             # presupuesto del bucle de caza: 9 min de reloj (el numero de intentos que quepan)
   ESPERA_SEG: "60"
 
 jobs:
   cazar-capacidad:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Instalar OCI CLI
         run: pip install --quiet oci-cli
@@ -87,11 +87,11 @@ jobs:
           fi
           echo "Subred: OK"
 
-          # ---- BUCLE DE INTENTOS ----
+          # ---- BUCLE DE INTENTOS (limitado por reloj, no por numero) ----
           n=0
-          until [ "$n" -ge "$INTENTOS_POR_RUN" ]; do
+          while [ "$SECONDS" -lt "$CAZA_SEG" ]; do
             n=$((n+1))
-            echo "[$(date -u '+%H:%M:%S') UTC] Intento $n de $INTENTOS_POR_RUN..."
+            echo "[$(date -u '+%H:%M:%S') UTC] Intento $n (${SECONDS}s de ${CAZA_SEG}s de presupuesto)..."
 
             SALIDA=$(oci compute instance launch \
               --availability-domain "$AD" \
